@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3
+- Fixed: the "Sounds → call" slider was also changing how loud sounds were in your ears. Now it only changes the call, and "Sounds → your ears" only changes what you hear.
+- Your ears slider is adjusted once on update so sounds stay just as loud for you as before.
+
 ## 1.4.2
 - "Use a cookies file…" now adds to your saved logins instead of replacing them, so you can add one file for YouTube and another for Instagram.
 

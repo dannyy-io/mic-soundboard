@@ -374,7 +374,7 @@ class Mixer:
     def _monitor_cb(self, outdata, frames, time_info, status):
         out = np.zeros((frames, 2), np.float32)
         with self.lock:
-            self._mix_voices(out, "monitor", self.sound_gain * self.monitor_gain)
+            self._mix_voices(out, "monitor", self.monitor_gain)  # ears only, the call slider doesn't touch it
         self._write(outdata, out)
 
 
@@ -940,6 +940,9 @@ class App:
         self.root = root
         self.mixer = Mixer()
         self.cfg = self.load_config()
+        if not self.cfg.get("ears_separate") and "monitor_vol" in self.cfg:
+            # Before 1.4.3 the call slider also scaled what you heard. Keep your ears just as loud as before.
+            self.cfg["monitor_vol"] = max(1, round(self.cfg["monitor_vol"] * self.cfg.get("sound_vol", 70) / 100))
         self.sounds = [s for s in self.cfg.get("sounds", []) if isinstance(s, dict) and s.get("path")]
         self.stop_hotkey = self.cfg.get("stop_hotkey", "")
         self.cache = {}
@@ -1694,6 +1697,7 @@ class App:
             "mic_vol": self.mic_vol.get(),
             "sound_vol": self.snd_vol.get(),
             "monitor_vol": self.mon_vol.get(),
+            "ears_separate": True,
             "one_at_a_time": self.exclusive_var.get(),
             "noise_suppression": self.noise_var.get(),
             "link_browser": self.cfg.get("link_browser", "Off"),
