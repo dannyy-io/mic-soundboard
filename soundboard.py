@@ -522,24 +522,22 @@ def friendly_download_error(text, url=""):
     return text[:300] or "The download failed."
 
 
-def download_audio(url, report, browser=None):
-    """Download a link's audio as a 48 kHz WAV in data/sounds. Returns (title, path).
+def _login_args(browser):
+    if browser and browser != "Off":
+        return ["--cookies-from-browser", browser.lower()]
+    if cookies_file():
+        return ["--cookies", cookies_file()]
+    return []
+
+
+def _run_yt_dlp(url, args, report, convert_word="Converting..."):
+    """Run yt-dlp on one link and return its after_move JSON (title, filepath, webpage_url).
     report(kind, value) is called with ("progress", percent) and ("status", text)."""
-    os.makedirs(SOUNDS_DIR, exist_ok=True)
     cmd = [sys.executable, "-m", "yt_dlp", url,
            "--no-playlist", "--windows-filenames", "--newline", "--progress", "--no-simulate",
            "--progress-template", "download:PROG %(progress._percent_str)s",
-           "-f", "bestaudio/best", "-x", "--audio-format", "wav",
-           "--postprocessor-args", "ExtractAudio:-ar 48000",
            "--ffmpeg-location", ffmpeg_dir() or "",
-           "--match-filter", f"duration <=? {DL_MAX_MINUTES * 60}",
-           "--max-filesize", "300M",
-           "-o", os.path.join(SOUNDS_DIR, "%(title).80B [%(id)s].%(ext)s"),
-           "-O", "after_move:%(.{title,filepath})j"]
-    if browser and browser != "Off":
-        cmd += ["--cookies-from-browser", browser.lower()]
-    elif cookies_file():
-        cmd += ["--cookies", cookies_file()]
+           "-O", "after_move:%(.{title,filepath,webpage_url})j", *args]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                             errors="replace", env=_tool_env(), creationflags=NO_WINDOW, bufsize=1)
     result, errors = None, []
@@ -556,15 +554,79 @@ def download_audio(url, report, browser=None):
                 pass
         elif "ERROR" in line:
             errors.append(line)
-        elif "[ExtractAudio]" in line:
-            report("status", "Converting...")
+        elif "[ExtractAudio]" in line or "[Merger]" in line or "[VideoConvertor]" in line:
+            report("status", convert_word)
     proc.wait()
     if result and result.get("filepath") and os.path.exists(result["filepath"]):
-        return result.get("title") or os.path.basename(result["filepath"]), result["filepath"]
+        return result
     if errors:
         raise RuntimeError(friendly_download_error(errors[-1], url))
-    raise RuntimeError(f"Nothing was downloaded. Videos longer than {DL_MAX_MINUTES} minutes are skipped, "
-                       "so try a shorter one.")
+    return None
+
+
+def download_audio(url, report, browser=None):
+    """Download a link's audio as a 48 kHz WAV in data/sounds. Returns (title, path, page_url)."""
+    os.makedirs(SOUNDS_DIR, exist_ok=True)
+    result = _run_yt_dlp(url, [
+        "-f", "bestaudio/best", "-x", "--audio-format", "wav",
+        "--postprocessor-args", "ExtractAudio:-ar 48000",
+        "--match-filter", f"duration <=? {DL_MAX_MINUTES * 60}",
+        "--max-filesize", "300M",
+        "-o", os.path.join(SOUNDS_DIR, "%(title).80B [%(id)s].%(ext)s"),
+        *_login_args(browser)], report)
+    if not result:
+        raise RuntimeError(f"Nothing was downloaded. Videos longer than {DL_MAX_MINUTES} minutes are skipped, "
+                           "so try a shorter one.")
+    path = result["filepath"]
+    return result.get("title") or os.path.basename(path), path, result.get("webpage_url") or url
+
+
+def download_video(url, out_base, report, browser=None):
+    """Download a link's video as an .mp4 at out_base + ".mp4" (or another extension if mp4 isn't possible).
+    Returns the saved file's path."""
+    result = _run_yt_dlp(url, [
+        "-f", "bv*[ext=mp4][vcodec^=avc]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",   # plays everywhere (H.264 + AAC)
+        "--merge-output-format", "mp4",
+        "--force-overwrites",
+        "-o", out_base.replace("%", "%%") + ".%(ext)s",
+        *_login_args(browser)], report, convert_word="Putting the video and sound together...")
+    if not result:
+        raise RuntimeError("Nothing was downloaded.")
+    return result["filepath"]
+
+
+def safe_filename(name):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", name).strip(" .")
+    return name[:100] or "sound"
+
+
+def downloads_folder():
+    d = os.path.join(os.path.expanduser("~"), "Downloads")
+    return d if os.path.isdir(d) else os.path.expanduser("~")
+
+
+def show_in_folder(path):
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except OSError:
+        pass
+
+
+def ensure_downloader(report):
+    """Install the downloader if it's missing, or update it if it's old. Returns True if it was just updated."""
+    if not downloader_installed():
+        report("status", "Setting up the downloader (one time, about 80 MB). This can take a minute...")
+        ok, msg = install_downloader()
+        if not ok:
+            raise RuntimeError("Couldn't set up the downloader. Check your internet connection.\n" + msg)
+        return True
+    if time.time() - _dl_state().get("updated", 0) > DL_UPDATE_EVERY:
+        report("status", "Updating the downloader...")
+        return install_downloader()[0]
+    return False
 
 
 class LinkDialog:
@@ -678,27 +740,18 @@ class LinkDialog:
     def work(self, url, browser):
         report = lambda kind, value: self.q.put((kind, value))
         try:
-            updated = False
-            if not downloader_installed():
-                report("status", "Setting up the downloader (one time, about 80 MB). This can take a minute...")
-                ok, msg = install_downloader()
-                if not ok:
-                    raise RuntimeError("Couldn't set up the downloader. Check your internet connection.\n" + msg)
-                updated = True
-            elif time.time() - _dl_state().get("updated", 0) > DL_UPDATE_EVERY:
-                report("status", "Updating the downloader...")
-                updated = install_downloader()[0]
+            updated = ensure_downloader(report)
             report("status", "Downloading...")
             try:
-                title, path = download_audio(url, report, browser)
+                title, path, page = download_audio(url, report, browser)
             except RuntimeError as e:
                 if updated or any(w in str(e) for w in ("logged in", "login", "private", "15 minutes")):
                     raise
                 report("status", "That didn't work. Updating the downloader and trying again...")
                 install_downloader()
                 report("status", "Downloading...")
-                title, path = download_audio(url, report, browser)
-            report("done", (title, path))
+                title, path, page = download_audio(url, report, browser)
+            report("done", (title, path, page))
         except Exception as e:
             report("error", str(e))
 
@@ -723,9 +776,9 @@ class LinkDialog:
                 self.bar.stop()
                 self.bar.config(mode="determinate")
                 if kind == "done":
-                    title, path = value
+                    title, path, page = value
                     self.bar["value"] = 100
-                    self.app.add_sound(path, title)
+                    self.app.add_sound(path, title, url=page)
                     self.url_var.set("")
                     self.say(f"Added “{title}”. Paste another link, or close this window.")
                 else:
@@ -737,6 +790,143 @@ class LinkDialog:
         if self.busy and not messagebox.askyesno("Still downloading", "Close anyway? The download will finish "
                                                  "in the background and the sound will still be added.",
                                                  parent=self.win):
+            return
+        if self.busy:
+            self.win.withdraw()
+            self.app.orphan_link_dialog(self)
+        else:
+            self.win.destroy()
+
+
+class VideoDialog:
+    """Right-click a sound → Download video: saves the video from the link the sound came from as an .mp4."""
+
+    def __init__(self, app, index):
+        self.app, self.sound = app, app.sounds[index]
+        self.q = queue.Queue()
+        self.busy = False
+        self.saved = None
+        w = self.win = tk.Toplevel(app.root)
+        w.title(f"Download video: {self.sound['name']}")
+        w.transient(app.root)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+
+        url = self.sound.get("url", "")
+        ttk.Label(w, wraplength=560, justify="left",
+                  text="Video link:" if url else
+                  "This sound doesn't have a link saved (it was added before this feature, or from a file). "
+                  "Paste the video's link and it's remembered for next time:").pack(anchor="w", padx=12, pady=(12, 4))
+        row = ttk.Frame(w)
+        row.pack(fill="x", padx=12)
+        self.url_var = tk.StringVar(value=url or LinkDialog.clipboard_link(self))
+        self.entry = ttk.Entry(row, textvariable=self.url_var, width=60)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", lambda e: self.start())
+        ttk.Button(row, text="Paste", command=lambda: LinkDialog.paste(self)).pack(side="left", padx=(6, 0))
+
+        row1 = ttk.Frame(w)
+        row1.pack(fill="x", padx=12, pady=(8, 0))
+        ttk.Label(row1, text="Use my browser login:").pack(side="left")
+        self.browser_var = tk.StringVar(value=app.cfg.get("link_browser", "Off"))
+        ttk.Combobox(row1, textvariable=self.browser_var, values=BROWSERS, state="readonly",
+                     width=10).pack(side="left", padx=6)
+
+        row2 = ttk.Frame(w)
+        row2.pack(fill="x", padx=12, pady=10)
+        self.go_btn = ttk.Button(row2, text="Download video…", command=self.start)
+        self.go_btn.pack(side="left")
+        self.bar = ttk.Progressbar(row2, length=260, maximum=100)
+        self.bar.pack(side="left", padx=10)
+        self.open_btn = ttk.Button(row2, text="Show in folder", command=lambda: show_in_folder(self.saved))
+        self.msg = ttk.Label(w, text="You pick where to save it. It's saved as an .mp4 that plays anywhere.",
+                             foreground="#666", wraplength=560, justify="left")
+        self.msg.pack(anchor="w", padx=12, pady=(0, 12))
+        self.entry.focus_set()
+        self.poll()
+
+    def say(self, text, error=False):
+        self.msg.config(text=text, foreground="#c92a2a" if error else "#333")
+
+    def start(self):
+        if self.busy:
+            return
+        url = self.url_var.get().strip()
+        if not url.startswith("http"):
+            self.say("Paste a link that starts with http first.", error=True)
+            return
+        dest = filedialog.asksaveasfilename(
+            parent=self.win, title="Save video as", initialdir=downloads_folder(),
+            initialfile=safe_filename(self.sound["name"]) + ".mp4", defaultextension=".mp4",
+            filetypes=[("MP4 video", "*.mp4"), ("All files", "*.*")])
+        if not dest:
+            return
+        if not downloader_installed() and not messagebox.askyesno(
+                "One-time setup", "The first time, the soundboard needs to download its YouTube downloader "
+                                  "(about 80 MB). Continue?", parent=self.win):
+            return
+        if self.sound.get("url") != url and self.sound in self.app.sounds:
+            self.sound["url"] = url
+            self.app.save_config()
+        self.busy = True
+        self.open_btn.pack_forget()
+        self.go_btn.config(state="disabled")
+        self.bar.config(mode="indeterminate")
+        self.bar.start(15)
+        threading.Thread(target=self.work, args=(url, os.path.splitext(dest)[0], self.browser_var.get()),
+                         daemon=True).start()
+
+    def work(self, url, out_base, browser):
+        report = lambda kind, value: self.q.put((kind, value))
+        try:
+            updated = ensure_downloader(report)
+            report("status", "Downloading the video...")
+            try:
+                path = download_video(url, out_base, report, browser)
+            except RuntimeError as e:
+                if updated or any(w in str(e) for w in ("logged in", "login", "private")):
+                    raise
+                report("status", "That didn't work. Updating the downloader and trying again...")
+                install_downloader()
+                report("status", "Downloading the video...")
+                path = download_video(url, out_base, report, browser)
+            report("done", path)
+        except Exception as e:
+            report("error", str(e))
+
+    def poll(self):
+        if not self.win.winfo_exists():
+            return
+        while True:
+            try:
+                kind, value = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                self.say(value)
+            elif kind == "progress":
+                if str(self.bar.cget("mode")) != "determinate":
+                    self.bar.stop()
+                    self.bar.config(mode="determinate")
+                self.bar["value"] = value
+            elif kind in ("done", "error"):
+                self.busy = False
+                self.go_btn.config(state="normal")
+                self.bar.stop()
+                self.bar.config(mode="determinate")
+                if kind == "done":
+                    self.saved = value
+                    self.bar["value"] = 100
+                    self.open_btn.pack(side="left")
+                    self.say(f"Saved “{os.path.basename(value)}”.")
+                else:
+                    self.bar["value"] = 0
+                    self.say(value, error=True)
+        self.win.after(50, self.poll)
+
+    def close(self):
+        if self.busy and not messagebox.askyesno("Still downloading", "Stop waiting and close? The video will "
+                                                 "still finish saving in the background.", parent=self.win):
             return
         if self.busy:
             self.win.withdraw()
@@ -1051,7 +1241,7 @@ class App:
                         command=self.save_config).pack(side="right", padx=8)
 
         ttk.Label(self.root, foreground="#666",
-                  text="Right-click a sound to trim it, rename it, give it a hotkey or remove it.").pack(
+                  text="Right-click a sound to trim it, download its video, give it a hotkey or remove it.").pack(
             fill="x", padx=10, pady=(4, 0))
 
         outer = ttk.Frame(self.root)
@@ -1232,10 +1422,17 @@ class App:
         if d:
             self.add_paths(sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(AUDIO_EXTS)))
 
-    def add_sound(self, path, name):
-        if any(s["path"] == path for s in self.sounds):
-            return
-        self.sounds.append({"path": path, "name": name, "hotkey": ""})
+    def add_sound(self, path, name, url=None):
+        for s in self.sounds:
+            if s["path"] == path:
+                if url and not s.get("url"):
+                    s["url"] = url
+                    self.save_config()
+                return
+        sound = {"path": path, "name": name, "hotkey": ""}
+        if url:
+            sound["url"] = url          # lets you download the video later (right-click → Download video)
+        self.sounds.append(sound)
         self.preload([path])
         self.render_sounds()
         self.save_config()
@@ -1304,6 +1501,9 @@ class App:
         m.add_command(label="Trim…", command=lambda: TrimDialog(self, i))
         m.add_command(label="Rename…", command=lambda: self.rename(i))
         m.add_separator()
+        m.add_command(label="Download video…", command=lambda: VideoDialog(self, i))
+        m.add_command(label="Save sound file as…", command=lambda: self.save_sound_file(i))
+        m.add_separator()
         if i > 0:
             m.add_command(label="Move left", command=lambda: self.move(i, -1))
         if i < len(self.sounds) - 1:
@@ -1321,6 +1521,39 @@ class App:
 
     def update_stop_label(self):
         self.stop_btn.config(text="■ Stop all" + (f"  [{self.stop_hotkey}]" if self.stop_hotkey else ""))
+
+    def save_sound_file(self, i):
+        """Save a copy of a sound's audio file somewhere you pick (just the trimmed part, if it's trimmed)."""
+        s = self.sounds[i]
+        src = s["path"]
+        if not os.path.exists(src):
+            messagebox.showerror("File not found", f"This sound's file is missing:\n{src}")
+            return
+        cut = bool(s.get("start") or s.get("end"))
+        only_cut = cut and messagebox.askyesnocancel(
+            "Save sound file", f"“{s['name']}” is trimmed.\n\nYes: save just the trimmed part (as a .wav)\n"
+                               "No: save the whole original file")
+        if only_cut is None:
+            return
+        ext = ".wav" if only_cut else os.path.splitext(src)[1].lower()
+        dest = filedialog.asksaveasfilename(
+            title="Save sound file as", initialdir=downloads_folder(), initialfile=safe_filename(s["name"]) + ext,
+            defaultextension=ext, filetypes=[(f"{ext[1:].upper()} file", "*" + ext), ("All files", "*.*")])
+        if not dest:
+            return
+        try:
+            if only_cut:
+                data = self.get_audio(src)
+                if data is None:
+                    return
+                sf.write(dest, trimmed(s, data), SR)
+            elif os.path.normcase(os.path.abspath(dest)) != os.path.normcase(os.path.abspath(src)):
+                shutil.copyfile(src, dest)
+        except Exception as e:
+            messagebox.showerror("Couldn't save", f"Couldn't save the file:\n{e}")
+            return
+        self.set_status(f"Saved “{os.path.basename(dest)}”.")
+        show_in_folder(dest)
 
     def rename(self, i):
         name = simpledialog.askstring("Rename", "New name:", initialvalue=self.sounds[i]["name"], parent=self.root)

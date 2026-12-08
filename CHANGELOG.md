@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0
+- New: right-click a sound and choose **Download video…** to save the video it came from as an .mp4. Sounds you add from a link remember it. For older sounds, paste the link once and it's remembered.
+- New: **Save sound file as…** saves a copy of the sound's audio. If it's trimmed, you can save just the trimmed part.
+
 ## 1.4.3
 - Fixed: the "Sounds → call" slider was also changing how loud sounds were in your ears. Now it only changes the call, and "Sounds → your ears" only changes what you hear.
 - Your ears slider is adjusted once on update so sounds stay just as loud for you as before.
